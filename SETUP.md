@@ -102,7 +102,7 @@ rm -r apps/consumer/src apps/consumer/test libs/contracts/src
 
 ```bash
 rsync -a --exclude .git --exclude .idea --exclude .DS_Store --exclude README.md --exclude SETUP.md \
-  ~/WorkSpace/nestjs/nestjs-starter-rabbitmq/ ./
+  ~/WorkSpace/boilerplates/nestjs/nestjs-starter-rabbitmq/ ./
 ```
 
 Команда добавит новые файлы и заменит созданные Nest: `nest-cli.json`, `tsconfig.json`, `.gitignore`, `main.ts` и `app.module.ts` в `apps/api/src/`. Копируйте сразу после шага 1, пока своего кода в проекте нет.
