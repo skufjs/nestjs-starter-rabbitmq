@@ -1,0 +1,185 @@
+services:
+  # Сервис api: отвечает на HTTP-запросы, кладёт задачи в очередь, отправляет события
+  nestjs-app-rabbitmq:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+      target: development
+    image: nestjs-rabbitmq:dev
+    pull_policy: never
+    container_name: nestjs-app-rabbitmq
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+    ports:
+      - "${APP_PORT:-3000}:3000"
+      - "127.0.0.1:${DEBUG_PORT:-9229}:9229"
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-postgres-rabbitmq:
+        condition: service_healthy
+      nestjs-redis-rabbitmq:
+        condition: service_healthy
+      nestjs-broker-rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # Worker — задачи из очереди и расписание сервиса api (тот же код без HTTP).
+  # Собирает код сам, в папку dist/apps/worker, и не зависит от перезапусков приложения
+  nestjs-worker-rabbitmq:
+    image: nestjs-rabbitmq:dev
+    pull_policy: never
+    container_name: nestjs-worker-rabbitmq
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+    command: [ "npm", "run", "worker:docker" ]
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-app-rabbitmq:
+        condition: service_started
+      nestjs-postgres-rabbitmq:
+        condition: service_healthy
+      nestjs-redis-rabbitmq:
+        condition: service_healthy
+
+  # Consumer — второй сервис: события и запросы из RabbitMQ. HTTP нет, база своя
+  nestjs-consumer-rabbitmq:
+    image: nestjs-rabbitmq:dev
+    pull_policy: never
+    container_name: nestjs-consumer-rabbitmq
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env
+    environment:
+      DB_DATABASE: ${CONSUMER_DB_DATABASE}
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+    command: [ "npm", "run", "consumer:docker" ]
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-app-rabbitmq:
+        condition: service_started
+      nestjs-postgres-rabbitmq:
+        condition: service_healthy
+      nestjs-broker-rabbitmq:
+        condition: service_healthy
+
+  # База данных PostgreSQL: по одной базе на сервис
+  nestjs-postgres-rabbitmq:
+    image: postgres:18.7-alpine
+    container_name: nestjs-postgres-rabbitmq
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:${DB_FORWARD_PORT:-5432}:5432"
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # RabbitMQ — сообщения между сервисами
+  nestjs-broker-rabbitmq:
+    image: rabbitmq:4.4.2-management-alpine
+    container_name: nestjs-broker-rabbitmq
+    # Имя узла постоянное: по нему RabbitMQ находит свои данные в томе
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_FORWARD_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity" ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # Redis — очередь задач BullMQ
+  nestjs-redis-rabbitmq:
+    image: redis:8.12.2-alpine
+    container_name: nestjs-redis-rabbitmq
+    restart: unless-stopped
+    # noeviction: при нехватке памяти Redis откажет в записи, но не удалит задачи
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD:-}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:${REDIS_FORWARD_PORT:-6379}:6379"
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Только для разработки: интерфейс управления БД (pgAdmin)
+  nestjs-pgadmin-rabbitmq:
+    image: dpage/pgadmin4:9.20
+    container_name: nestjs-pgadmin-rabbitmq
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-8080}:80"
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/misc/ping" ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      nestjs-postgres-rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  node_modules:
+
+networks:
+  nestjs-rabbitmq-network:
+    driver: bridge

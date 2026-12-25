@@ -1,0 +1,31 @@
+# Dependencies
+/node_modules/
+
+# Build
+/dist/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.*
+!.env.example
+!.env.docker
+!.env.production.example
+
+# Testing
+/coverage/
+
+# Logs
+*.log
+
+# IDE & Editors
+/.idea/
+/.vscode/
+/.zed
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude
+.claude/settings.local.json

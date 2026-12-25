@@ -1,0 +1,173 @@
+# Production. На сервере (Dokploy) используется только этот файл.
+# container_name не задан: так на одном сервере уживаются несколько окружений,
+# а worker можно запустить в нескольких копиях.
+
+x-nestjs-env: &nestjs-env
+  NODE_ENV: production
+  PORT: 3000
+
+  DB_HOST: ${DB_HOST:?}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_DATABASE: ${DB_DATABASE:?}
+  DB_USERNAME: ${DB_USERNAME:?}
+  DB_PASSWORD: ${DB_PASSWORD:?}
+
+  RABBITMQ_HOST: ${RABBITMQ_HOST:?}
+  RABBITMQ_PORT: ${RABBITMQ_PORT:-5672}
+  RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:?}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?}
+
+  REDIS_HOST: ${REDIS_HOST:?}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+
+services:
+  # Сервис api: HTTP
+  nestjs-app-rabbitmq:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+      target: production
+    image: nestjs-rabbitmq:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *nestjs-env
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-migrate-rabbitmq:
+        condition: service_completed_successfully
+      nestjs-redis-rabbitmq:
+        condition: service_healthy
+      nestjs-broker-rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Worker — задачи из очереди и расписание
+  nestjs-worker-rabbitmq:
+    image: nestjs-rabbitmq:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # Должно быть больше самой долгой задачи: иначе она прервётся на середине
+    stop_grace_period: 60s
+    environment:
+      <<: *nestjs-env
+    command: [ "node", "dist/apps/worker/worker.js" ]
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-app-rabbitmq:
+        condition: service_healthy
+
+  # Consumer — второй сервис: события и запросы из RabbitMQ
+  nestjs-consumer-rabbitmq:
+    image: nestjs-rabbitmq:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # Больше, чем gracePeriod в apps/consumer/src/messaging/transport.ts
+    stop_grace_period: 60s
+    environment:
+      <<: *nestjs-env
+      DB_DATABASE: ${CONSUMER_DB_DATABASE:?}
+    command: [ "node", "dist/apps/consumer/main.js" ]
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-migrate-rabbitmq:
+        condition: service_completed_successfully
+      nestjs-broker-rabbitmq:
+        condition: service_healthy
+
+  # Миграции — выполняются один раз перед запуском новой версии и завершаются
+  nestjs-migrate-rabbitmq:
+    image: nestjs-rabbitmq:latest
+    pull_policy: never
+    init: true
+    restart: "no"
+    environment:
+      <<: *nestjs-env
+      CONSUMER_DB_DATABASE: ${CONSUMER_DB_DATABASE:?}
+    command: [ "node", "scripts/migrate.mjs" ]
+    networks:
+      - nestjs-rabbitmq-network
+    depends_on:
+      nestjs-postgres-rabbitmq:
+        condition: service_healthy
+
+  # База данных PostgreSQL: по одной базе на сервис
+  nestjs-postgres-rabbitmq:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data-prod:/var/lib/postgresql
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # RabbitMQ — сообщения между сервисами
+  nestjs-broker-rabbitmq:
+    image: rabbitmq:4.4.2-management-alpine
+    # Имя узла постоянное: по нему RabbitMQ находит свои данные в томе
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes:
+      - rabbitmq-data-prod:/var/lib/rabbitmq
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity" ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # Redis — очередь задач BullMQ
+  nestjs-redis-rabbitmq:
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data-prod:/data
+    networks:
+      - nestjs-rabbitmq-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres-data-prod:
+  redis-data-prod:
+  rabbitmq-data-prod:
+
+networks:
+  nestjs-rabbitmq-network:
+    driver: bridge
